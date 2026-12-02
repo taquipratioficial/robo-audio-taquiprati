@@ -12,7 +12,7 @@ concurrency:
 jobs:
   audio:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/setup-python@v5
         with:
@@ -25,6 +25,7 @@ jobs:
         env:
           TQP_SITE: ${{ secrets.TQP_SITE }}
           TQP_TOKEN: ${{ secrets.TQP_TOKEN }}
+          TQP_MINUTOS: "50"
         run: |
           cat > gerar_audio.py <<'PYEOF'
           """
@@ -49,7 +50,9 @@ jobs:
           SITE = os.environ.get("TQP_SITE", "").rstrip("/")
           TOKEN = os.environ.get("TQP_TOKEN", "")
           HDR = {"X-TQP-Token": TOKEN, "User-Agent": "TaquipratiAudioBot/1.0 (+github actions)"}
-          LIMITE = int(os.environ.get("TQP_LIMITE", "5"))
+          LIMITE = int(os.environ.get("TQP_LIMITE", "1"))
+          TEMPO_MAX = int(os.environ.get("TQP_MINUTOS", "50")) * 60  # para de pegar crônicas novas depois disso
+          USAR_PIPER = os.environ.get("TQP_PIPER", "0") == "1"
 
 
           def pendentes():
@@ -123,14 +126,14 @@ jobs:
                       f.write(r.content)
                   VINHETAS[url] = caminho
               filtro = (
-                  "[0:a]aresample=44100,aformat=channel_layouts=mono[v];"
-                  "anullsrc=r=44100:cl=mono,atrim=duration=0.5[p];"
-                  "[1:a]aresample=44100,aformat=channel_layouts=mono[f];"
+                  "[0:a]aresample=24000,aformat=channel_layouts=mono[v];"
+                  "anullsrc=r=24000:cl=mono,atrim=duration=0.5[p];"
+                  "[1:a]aresample=24000,aformat=channel_layouts=mono[f];"
                   "[v][p][f]concat=n=3:v=0:a=1[out]"
               )
               subprocess.run(
                   ["ffmpeg", "-y", "-loglevel", "error", "-i", VINHETAS[url], "-i", fala,
-                   "-filter_complex", filtro, "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "64k", destino],
+                   "-filter_complex", filtro, "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "40k", destino],
                   check=True,
               )
 
@@ -155,46 +158,78 @@ jobs:
               return True
 
 
+          def processar(item):
+              """Gera e envia uma crônica. Devolve True se deu certo."""
+              print(f"• {item['titulo']} (ID {item['id']}, voz {item['voz']})", flush=True)
+              with tempfile.TemporaryDirectory() as d:
+                  mp3 = os.path.join(d, "audio.mp3")
+                  voz = item["voz"]
+                  try:
+                      gerar_edge(item["texto"], item["voz"], item.get("velocidade", "-5%"), mp3)
+                  except Exception as e:  # noqa: BLE001
+                      if not USAR_PIPER:
+                          print(f"   ✗ {e} — fica para a próxima rodada", flush=True)
+                          return False
+                      print(f"   ! {e} — tentando a voz Piper", flush=True)
+                      try:
+                          gerar_piper(item["texto"], mp3)
+                          voz = "piper:pt_BR-faber-medium"
+                      except Exception as e2:  # noqa: BLE001
+                          print(f"   ✗ Piper também falhou: {e2}", flush=True)
+                          return False
+                  if item.get("vinheta"):
+                      final = os.path.join(d, "final.mp3")
+                      try:
+                          com_vinheta(item["vinheta"], mp3, final)
+                          mp3 = final
+                      except Exception as e:  # noqa: BLE001
+                          print(f"   ✗ não consegui juntar a vinheta: {e}", flush=True)
+                          return False
+                  return enviar(item, mp3, voz)
+
+
           def main():
               if not SITE or not TOKEN:
                   sys.exit("Faltam os segredos TQP_SITE e TQP_TOKEN no GitHub (Settings › Secrets › Actions).")
-              itens = pendentes()
-              if not itens:
-                  print("Nenhuma crônica esperando áudio. Até a próxima hora!")
-                  return
-              falhas = 0
-              for item in itens:
-                  print(f"• {item['titulo']} (ID {item['id']}, voz {item['voz']})")
-                  with tempfile.TemporaryDirectory() as d:
-                      mp3 = os.path.join(d, "audio.mp3")
-                      voz = item["voz"]
-                      try:
-                          gerar_edge(item["texto"], item["voz"], item.get("velocidade", "-5%"), mp3)
-                      except Exception as e:  # noqa: BLE001
-                          print(f"   ! {e} — tentando a voz Piper")
-                          try:
-                              gerar_piper(item["texto"], mp3)
-                              voz = "piper:pt_BR-faber-medium"
-                          except Exception as e2:  # noqa: BLE001
-                              print(f"   ✗ Piper também falhou: {e2}")
-                              falhas += 1
-                              continue
-                      if item.get("vinheta"):
-                          final = os.path.join(d, "final.mp3")
-                          try:
-                              com_vinheta(item["vinheta"], mp3, final)
-                              mp3 = final
-                          except Exception as e:  # noqa: BLE001
-                              print(f"   ✗ não consegui juntar a vinheta: {e}")
-                              falhas += 1
-                              continue
-                      if not enviar(item, mp3, voz):
+              comeco = time.time()
+              feitas = falhas = 0
+              while time.time() - comeco < TEMPO_MAX:
+                  itens = pendentes()
+                  if not itens:
+                      break
+                  for item in itens:
+                      if processar(item):
+                          feitas += 1
+                      else:
                           falhas += 1
-              if falhas:
-                  sys.exit(f"{falhas} crônica(s) com problema — veja as mensagens acima.")
+                  if falhas >= 5 and falhas > feitas:
+                      print("Muitas falhas seguidas; paro por aqui e tento na próxima hora.")
+                      break
+              print(f"Fim: {feitas} crônica(s) feitas, {falhas} com problema." if feitas or falhas
+                    else "Nenhuma crônica esperando áudio. Até a próxima hora!")
+              if falhas and not feitas:
+                  sys.exit(1)
 
 
           if __name__ == "__main__":
               main()
           PYEOF
           python gerar_audio.py
+
+  manter-ativo:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Manter o agendamento ligado
+        run: |
+          ultimo=$(git log -1 --format=%ct)
+          dias=$(( ($(date +%s) - ultimo) / 86400 ))
+          echo "Último registro há $dias dias"
+          if [ "$dias" -ge 40 ]; then
+            git config user.name "robo-taquiprati"
+            git config user.email "taquiprati@users.noreply.github.com"
+            git commit --allow-empty -m "Manter o robô ativo"
+            git push
+          fi
