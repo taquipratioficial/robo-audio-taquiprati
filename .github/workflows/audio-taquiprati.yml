@@ -18,7 +18,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Instalar
-        run: pip install "edge-tts>=7.2" "requests>=2.31" "mutagen>=1.47"
+        run: |
+          pip install "edge-tts>=7.2" "requests>=2.31" "mutagen>=1.47"
+          which ffmpeg || (sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg)
       - name: Fazer os audios
         env:
           TQP_SITE: ${{ secrets.TQP_SITE }}
@@ -108,6 +110,31 @@ jobs:
               subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", wav, "-ac", "1", "-b:a", "64k", destino], check=True)
 
 
+          VINHETAS = {}
+
+
+          def com_vinheta(url, fala, destino):
+              """Junta: vinheta + meio segundo de pausa + narração (tudo em MP3 mono)."""
+              if url not in VINHETAS:
+                  r = requests.get(url, headers={"User-Agent": HDR["User-Agent"]}, timeout=120)
+                  r.raise_for_status()
+                  caminho = os.path.join(tempfile.gettempdir(), f"vinheta-{len(VINHETAS)}.mp3")
+                  with open(caminho, "wb") as f:
+                      f.write(r.content)
+                  VINHETAS[url] = caminho
+              filtro = (
+                  "[0:a]aresample=44100,aformat=channel_layouts=mono[v];"
+                  "anullsrc=r=44100:cl=mono,atrim=duration=0.5[p];"
+                  "[1:a]aresample=44100,aformat=channel_layouts=mono[f];"
+                  "[v][p][f]concat=n=3:v=0:a=1[out]"
+              )
+              subprocess.run(
+                  ["ffmpeg", "-y", "-loglevel", "error", "-i", VINHETAS[url], "-i", fala,
+                   "-filter_complex", filtro, "-map", "[out]", "-c:a", "libmp3lame", "-b:a", "64k", destino],
+                  check=True,
+              )
+
+
           def enviar(item, arquivo, voz):
               seg = int(MP3(arquivo).info.length)
               with open(arquivo, "rb") as f:
@@ -150,6 +177,15 @@ jobs:
                               voz = "piper:pt_BR-faber-medium"
                           except Exception as e2:  # noqa: BLE001
                               print(f"   ✗ Piper também falhou: {e2}")
+                              falhas += 1
+                              continue
+                      if item.get("vinheta"):
+                          final = os.path.join(d, "final.mp3")
+                          try:
+                              com_vinheta(item["vinheta"], mp3, final)
+                              mp3 = final
+                          except Exception as e:  # noqa: BLE001
+                              print(f"   ✗ não consegui juntar a vinheta: {e}")
                               falhas += 1
                               continue
                       if not enviar(item, mp3, voz):
